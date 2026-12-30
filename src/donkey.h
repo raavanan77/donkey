@@ -6,6 +6,9 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <dirent.h>
+#include <stdio.h>
+#include <stdlib.h>
 
 #define STACK_SIZE (8*1024*1024)
 #define MAX_PATH_SIZE 128
@@ -13,6 +16,8 @@
 #define CRATE_PATH "/var/lib/donkey/crate/"
 #define CGROUP_PATH "/sys/fs/cgroup/"
 #define NSDIR "/var/lib/donkey/namespaces/"
+#define TABLE_SIZE 128
+#define NO_OF_REQ 516
 
 enum COMMAND {
     ERR = -1, IMAGE, CREATE, START, STOP, RUN, EXEC, RM, RMI, PS, STOPD,
@@ -26,18 +31,23 @@ enum LOGLEVEL{
     LERROR=-1, LINFO, LDEBUG, LWARNING, LFATAL
 };
 
-struct rootfs_t{
+struct hashnode_s{
+    __pid_t pid;
+    enum STATUS st;
+    enum COMMAND cmd;
+    time_t started_at;
+    char hostname[16];
+    char cratename[16];
+    char imagename[16];
     char source[MAX_PATH_SIZE];
     char target[MAX_PATH_SIZE];
+    struct utsname uts;
     char overlaycat[1024];
+    struct hashnode_s *next;
 };
 
-struct donkey_s{
-    enum COMMAND cmd;
-    struct utsname uts;
-    struct rootfs_t fs;
-    char hostname[16];
-    __pid_t pid;
+struct hashtable {
+    struct hashnode_s** head;
 };
 
 struct commands_s {     // Sends over socket with user input
@@ -48,20 +58,12 @@ struct commands_s {     // Sends over socket with user input
     } args;
 };
 
-struct crate_state{        // list of currently running crates
-    pid_t proc;
-    char cratename[16];
-    char imagename[16];
-    enum STATUS st;
-    time_t started_at;
-};
-
-struct shared_state{
-    int cratecount;
-    struct crate_state crates[100];
-    struct commands_s cmds;
-};
-
 int bufferstream(struct commands_s *msg, unsigned char *buffer, int iflag);
+
+void listcrate();
+
+unsigned int hash(char* str);
+
+struct hashtable* createtable();
 
 #endif // DONKEY_H
