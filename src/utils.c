@@ -15,19 +15,6 @@ int bufferstream(struct commands_s *data, unsigned char *buffer, int iflag){
     return pos;
 }
 
-void listcrate(){
-    DIR *dir;
-    struct dirent *entry;
-    dir = opendir(CRATE_PATH);
-    if(dir == NULL){
-        printf("Error listing crates\n");
-    }
-    while((entry = readdir(dir)) != NULL){
-        if(entry->d_type == DT_DIR && strlen(entry->d_name) > 2) printf("%s\n",entry->d_name);
-    }
-    if(closedir(dir) == -1) printf("ERROR closing Dir");
-}
-
 unsigned int hash(char* str){
     int length = strlen(str);
     unsigned int value = 0;
@@ -37,25 +24,62 @@ unsigned int hash(char* str){
     return value % TABLE_SIZE;
 }
 
-struct hashtable* createtable(){
+struct hashtable* createtable(void){
     struct hashtable* ht = (struct hashtable*)calloc(1, sizeof(struct hashtable));
-    ht->head = calloc(TABLE_SIZE, sizeof(struct hashtable));
+    ht->node = calloc(TABLE_SIZE, sizeof(struct hashnode_s*) * TABLE_SIZE);
     if(ht == NULL){
         exit(EXIT_FAILURE);
     }
-    for(int i=0; i < TABLE_SIZE; i++) ht->head[i] = NULL;
+    for(int i=0; i < TABLE_SIZE; i++) ht->node[i] = NULL;
     return ht;
 }
 
-int insertnode(struct hashnode_s* head){
+int insertnode(struct hashtable *table, struct hashnode_s* head){
     unsigned int name = hash(head->cratename);
-    if(name < 0) return -1;
     struct hashnode_s *newnode = malloc(sizeof(struct hashnode_s));
     if(newnode == NULL) return -1;
-
+    newnode = head;
+    // newnode->pid = head->pid;
+    // newnode->st = head->st;
+    // newnode->uts = head->uts;
+    // strcpy(newnode->cratename, head->cratename);
+    // strcpy(newnode->imagename, head->imagename);
+    // strcpy(newnode->hostname, head->hostname);
+    // strcpy(newnode->overlaycat, head->overlaycat);
+    // strcpy(newnode->source, head->source);
+    // strcpy(newnode->target, head->target);
+    newnode->next = table->node[name];
+    table->node[name] = newnode;
     return 0;
 }
 
-void removenode(struct hashtable* head){
+int removenode(struct hashtable *table, struct commands_s* cmd){
+    unsigned int name = hash(cmd->args.cratename);
+    if(strlen(cmd->args.cratename) < 1) return -1;
+    struct hashnode_s *at = table->node[name];
+    printf("Table No : %d and pointer : %p\n", name, table->node[name]);
+    while(at != NULL){
+        if(strcmp(at->cratename, cmd->args.cratename) == 0){
+            if(at->next != NULL) at = at->next;
+            free(at);
+            break;
+        }
+        at = at->next;
+    }
+    return 0;
+}
 
+void getnode(struct hashtable *table, struct commands_s* cmd, struct hashnode_s* node){
+    (void)node;
+    unsigned int name = hash(cmd->args.cratename);
+    if(strlen(cmd->args.cratename) < 1)return;
+    struct hashnode_s *at = table->node[name];
+    printf("Table No : %d and pointer : %p\n", name, table->node[name]);
+    while(at != NULL){
+        if(strcmp(at->cratename, cmd->args.cratename) == 0){
+            node = at;
+            break;
+        }
+        at = at->next;
+    }
 }

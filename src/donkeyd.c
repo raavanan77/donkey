@@ -5,9 +5,12 @@
 
 #define _GNU_SOURCE
 #include "donkey.h"
+#include <asm-generic/errno.h>
+#include <asm-generic/errno-base.h>
 #include <dirent.h>
 #include <err.h>
 #include <errno.h>
+#include <ftw.h>
 #include <poll.h>
 #include <sched.h>
 #include <signal.h>
@@ -25,27 +28,45 @@
 static volatile int keep_running = 1;
 struct hashtable *ht = NULL;
 
-static void donkeyshoe();
+void listcrate();
 void stopdaemon(int sig);
 void errorhandler(char *usercmd);
-static int spawn(struct hashnode_s* crate);
-int stopcrate(struct commands_s *cmd, struct hashnode_s *crate_data);
 void startcrate(struct commands_s *cmd, struct hashnode_s *crate_data);
-int createcrate(struct commands_s *path, struct hashnode_s* crate_data);
-int commandresolver(int argc, struct commands_s *cmd, struct hashnode_s *crate_data);
 
-int main(int argc, char *argv[]){
+static void donkeyshoe();
+static int spawn(struct hashnode_s* crate);
+static int remove_entry(const char *path, const struct stat *sb, int type, struct FTW *ftwbuf);
+
+int stopcrate(struct commands_s *cmd);
+int createcrate(struct commands_s *path);
+int removecrate(struct commands_s *cmd, char *output);
+int commandresolver(struct commands_s *cmd, struct hashnode_s *crate_data);
+int acknowledgeuser(struct pollfd *fd, struct hashnode_s *crate_data);
+
+int main(int argc, char* argv[]){
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(struct sigaction));
+    sa.sa_handler = stopdaemon;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;
+
     // Init the deamon
     openlog("donkeyd", LOG_PID, LOG_DAEMON);
-    donkeyshoe();
+    if(argc > 1) if(strcmp(argv[1], "daemon") == 0) donkeyshoe();
+    syslog(LOG_INFO, "ARG : %s", argv[1]);
     syslog(LOG_NOTICE, "Daemon started, PID: %d", getpid());
 
-    ht = createtable();             // Hashtable to store the state of the crates
-    int no_of_connections = 1;      // Socket's connection
-    struct pollfd *fds = (struct pollfd*)calloc(no_of_connections, sizeof(struct pollfd));
+    ht = createtable();               // Hashtable to store the state of the crates
+    int no_of_connections = 1;          // Socket's connection
+    struct pollfd fds[10];              // = (struct pollfd*)calloc(no_of_connections, sizeof(struct pollfd));
     struct sockaddr_un unix_sock;
     struct commands_s usercmd;
     struct hashnode_s carry;
+
+    memset(&unix_sock, 0, sizeof(struct sockaddr_un));
+    memset(&usercmd, 0, sizeof(struct commands_s));
+    memset(&carry, 0, sizeof(struct hashnode_s));
+    memset(fds, 0, sizeof(struct pollfd) * 10);
 
     // Create, Bind and Listen an Unix socket
     fds[0].fd = socket(AF_UNIX, SOCK_STREAM, 0);
@@ -61,6 +82,11 @@ int main(int argc, char *argv[]){
     if(listen(fds[0].fd, NO_OF_REQ) < 0) errorhandler("Socket failed to listen");
     fds[0].events = POLLIN;
 
+    if(sigaction(SIGINT,&sa, NULL) == -1){
+        errorhandler("SIGINT Failed");
+        exit(EXIT_FAILURE);
+    }
+
     while(keep_running){
         int polled_fd = poll(fds, no_of_connections, -1);
         if(polled_fd < 1) continue;
@@ -69,7 +95,6 @@ int main(int argc, char *argv[]){
             // Poll the connections for incoming event
             if(fds[i].revents & POLLIN){
                 if(i != 0){
-                    int tokencount = 0;
                     memset(&usercmd, 0, sizeof(usercmd));
 
                     int recvbytes = read(fds[i].fd, &usercmd.cmd, sizeof(enum COMMAND));
@@ -82,9 +107,11 @@ int main(int argc, char *argv[]){
                         }
                         no_of_connections--;
 
-                        // Realloc to temp fd struct pointer then hand over it back to fds
-                        struct pollfd *tfd = realloc(fds, no_of_connections * sizeof *fds);
-                        if(tfd != NULL) fds = tfd;
+                        /*
+                         * // Realloc to temp fd struct pointer then hand over it back to fds
+                         * struct pollfd *tfd = realloc(fds, no_of_connections * sizeof *fds);
+                         * if(tfd != NULL) fds = tfd;
+                        */
 
                         i--;
                         continue; // Done, skipping with continue to avoid listen for new client
@@ -107,7 +134,7 @@ int main(int argc, char *argv[]){
                     }
 
                     syslog(LOG_NOTICE, "Cname :%s Iname :%s", usercmd.args.cratename, usercmd.args.imagename);
-                    if(commandresolver(0, &usercmd, &carry) != 0){
+                    if(commandresolver(&usercmd, &carry) != 0){
                         if(usercmd.cmd == CREATE) syslog(LOG_NOTICE, "Commands failed");
                         //exit(EXIT_FAILURE);
                     }
@@ -117,7 +144,7 @@ int main(int argc, char *argv[]){
                 // Accept new connection and realloc the FDs array
                 polled_fd = accept(fds[i].fd, NULL, NULL);
                 if(polled_fd > 0){
-                    fds = realloc(fds, no_of_connections + 1);
+                    //fds = realloc(fds, no_of_connections + 1);
                     fds[no_of_connections].fd = polled_fd;
                     fds[no_of_connections].events = POLLIN;
                     no_of_connections++;
@@ -132,14 +159,11 @@ int main(int argc, char *argv[]){
         close(fds[c].fd);
     }
 
-    free(fds);
+    //free(fds);
+    closelog();
+    free(ht->node);
+    free(ht);
     exit(EXIT_SUCCESS);
-}
-
-void errorhandler(char *usercmd){
-    perror("ERROR Message:");
-    syslog(LOG_ERR, "%s", usercmd);
-    exit(EXIT_FAILURE);
 }
 
 static void donkeyshoe(){
@@ -169,24 +193,29 @@ static void donkeyshoe(){
 
 }
 
-int commandresolver(int argc, struct commands_s *cmd, struct hashnode_s *crate_data){
+int commandresolver(struct commands_s *cmd, struct hashnode_s *crate_data){
     syslog(LOG_NOTICE, "Solving a command :%d", cmd->cmd);
     switch (cmd->cmd){
         case CREATE:
-            syslog(LOG_NOTICE, "Calling create crate function");
-            if(createcrate(cmd, crate_data) == 0) return 0;
+            if(createcrate(cmd) == 0) return 0;
             return 1;
         case PS:
+            listcrate();
             break;
         case RUN:
             startcrate(cmd, crate_data);
             break;
+        case RM:
+            char out[MAXNAMLEN];
+            removecrate(cmd, out);
+            break;
         case RMI:
             break;
         case START:
+            startcrate(cmd, crate_data);
             break;
         case STOP:
-            stopcrate(cmd, crate_data);
+            stopcrate(cmd);
             break;
         case STOPD:
             syslog(LOG_NOTICE, "Stopping daemon");
@@ -200,20 +229,27 @@ int commandresolver(int argc, struct commands_s *cmd, struct hashnode_s *crate_d
 
 void startcrate(struct commands_s *cmd, struct hashnode_s *crate_data){
     struct stat crate_dir;
-    char *create_path, *create_prop_path = malloc(MAX_PATH_SIZE);
+    memset(&crate_dir, 0, sizeof(struct stat));
+    char *crate_prop_path = malloc(MAX_PATH_SIZE);
+    memset(crate_prop_path, 0, MAX_PATH_SIZE);
 
-    sprintf(create_path, "%s%s", CRATE_PATH, cmd->args.cratename);
-    stat(create_path, &crate_dir);
+    sprintf(crate_data->target, "%s%s", CRATE_PATH, cmd->args.cratename);
+    stat(crate_data->target, &crate_dir);
 
     if(S_ISDIR(crate_dir.st_mode)){
         struct hashnode_s* rdata = (struct hashnode_s*)crate_data;
-        sprintf(create_prop_path, "%s%s", create_path, "/props.txt");
 
-        syslog(LOG_NOTICE, "Crate path @ %s, Properties file @ %s\n", create_path, create_prop_path);
-        syslog(LOG_NOTICE, "Hostname : %s", rdata->hostname);
+        snprintf(crate_prop_path, MAXNAMLEN, "%s%s", crate_data->target, "/props.txt");
+        syslog(LOG_NOTICE, "Crate path @ %s, Properties file @ %s\n", crate_data->target, crate_prop_path);
 
-        FILE* crate_prop_file = fopen(create_prop_path, "r");
+        FILE* crate_prop_file = fopen(crate_prop_path, "r");
         int iscrate_proc = fread(rdata, sizeof(struct hashnode_s), 1, crate_prop_file);
+        syslog(LOG_INFO, "Crate name : %s", rdata->cratename);
+        syslog(LOG_INFO, "Crate hostname : %s", rdata->hostname);
+        syslog(LOG_INFO, "Crate image name : %s", rdata->imagename);
+        syslog(LOG_INFO, "Crate Overlay : %s", rdata->overlaycat);
+        syslog(LOG_INFO, "Crate's source : %s", rdata->source);
+        syslog(LOG_INFO, "Crate's target : %s", rdata->target);
 
         if(iscrate_proc > 0){
             syslog(LOG_NOTICE, "crate_prop_path :%s\n overlay :%s", rdata->target, rdata->overlaycat);
@@ -224,6 +260,9 @@ void startcrate(struct commands_s *cmd, struct hashnode_s *crate_data){
                 // Spawn a crate
                 if(spawn(crate_data) != 0) errorhandler("Spawning crate failed");
                 syslog(LOG_NOTICE, "Crate Spawned");
+                if(strlen(rdata->source) > 0){
+                    strcpy(crate_data->source, rdata->source);
+                }
                 exit(EXIT_SUCCESS);
             }
 
@@ -232,17 +271,18 @@ void startcrate(struct commands_s *cmd, struct hashnode_s *crate_data){
         }
         fclose(crate_prop_file);
     }
-    free(create_prop_path);
-    free(create_path);
+    free(crate_prop_path);
 }
 
-int stopcrate(struct commands_s *cmd, struct hashnode_s *crate_data){
+int stopcrate(struct commands_s *cmd){
     char *nsd = malloc(256);
+
+    getnode()
 
     syslog(LOG_NOTICE, "Stopping Crate :%s", crate_data->cratename);
     syslog(LOG_NOTICE, "Crate PID : %d", crate_data->pid);
 
-    if(kill(crate_data->pid, SIGKILL) == 0) {  // This is not suppose to happen fix this
+    if(kill(crate_data->pid, SIGTERM) == 0) {  // This is not suppose to happen fix this
         sprintf(nsd, "%sns/%s/pid", NSDIR, crate_data->cratename);
         if(umount(nsd) < 0) syslog(LOG_ERR, "umount %s failed", nsd);
         syslog(LOG_NOTICE, "Crate %s is shutdown", crate_data->cratename);
@@ -252,8 +292,10 @@ int stopcrate(struct commands_s *cmd, struct hashnode_s *crate_data){
     return 0;
 }
 
-int createcrate(struct commands_s *path, struct hashnode_s* crate_data){
-    char *part, *crate_prop_path = malloc(MAX_PATH_SIZE);
+int createcrate(struct commands_s *path){
+    char *udir = malloc(MAX_PATH_SIZE);
+    char *crate_prop_path = malloc(MAX_PATH_SIZE);
+    struct hashnode_s *crate_data = calloc(1, sizeof(struct hashnode_s));
     const char* upperdirs[3] = {"/diff", "/work", "/merged"};
 
     syslog(LOG_NOTICE, "Creating paths for %s crate", crate_data->cratename);
@@ -267,9 +309,9 @@ int createcrate(struct commands_s *path, struct hashnode_s* crate_data){
     if(mkdir(crate_data->target, 0755) != 0) syslog(LOG_ERR, "Creating crate failed");
 
     for(int i = 0; i < 3; i++){
-        sprintf(part, "%s%s", crate_data->target, upperdirs[i]);
-        syslog(LOG_NOTICE, "Creating path %s", part);
-        if(mkdir(part, 0755) != 0) syslog(LOG_ERR, "Creating %s dir failed", part);
+        sprintf(udir, "%s%s", crate_data->target, upperdirs[i]);
+        syslog(LOG_NOTICE, "Creating path %s", udir);
+        if(mkdir(udir, 0755) != 0) syslog(LOG_ERR, "Creating %s dir failed", udir);
     }
 
     if(strlen(path->args.imagename) > 0){
@@ -283,12 +325,19 @@ int createcrate(struct commands_s *path, struct hashnode_s* crate_data){
         syslog(LOG_NOTICE, "overlay param :%s", crate_data->overlaycat);
     }
 
-    strcpy(crate_data->target, part);
+    strcpy(crate_data->target, udir);
     FILE* crate_prop_file = fopen(crate_prop_path, "w+");
+    syslog(LOG_INFO, "Crate name : %s", path->args.cratename);
+    syslog(LOG_INFO, "Crate hostname : %s", crate_data->hostname);
+    syslog(LOG_INFO, "Crate image name : %s", path->args.imagename);
+    syslog(LOG_INFO, "Crate Overlay : %s", crate_data->overlaycat);
+    syslog(LOG_INFO, "Crate's source : %s", crate_data->source);
+    syslog(LOG_INFO, "Crate's target : %s", crate_data->target);
 
-    if(fwrite(crate_data, sizeof(struct  hashnode_s), 1, crate_prop_file) == 0){
+    if(fwrite(crate_data, sizeof(struct  hashnode_s), 1, crate_prop_file) > 0){
         syslog(LOG_NOTICE, "Crate created successfully");
-        free(part);
+        free(udir);
+        free(crate_data);
         free(crate_prop_path);
         fclose(crate_prop_file);
         return 0;
@@ -297,16 +346,54 @@ int createcrate(struct commands_s *path, struct hashnode_s* crate_data){
         syslog(LOG_NOTICE, "Crate created failed");
     }
 
-    free(part);
+    free(udir);
+    free(crate_data);
     free(crate_prop_path);
     fclose(crate_prop_file);
     return -1;
 }
 
+int removecrate(struct commands_s *cmd, char *output){
+    //if(crate_data->st == RUNNING) return -1;
+    int result = -1, err = 0;
+    struct stat dir;
+    memset(&dir, 0, sizeof(struct stat));
+    char *path = malloc(MAX_PATH_SIZE);
+    memset(path, 0, MAX_PATH_SIZE);
+
+    sprintf(path, "%s%s", CRATE_PATH, cmd->args.cratename);
+    result = stat(path, &dir); err = errno;
+    syslog(LOG_INFO, "Crate %s path is at %s", cmd->args.cratename, path);
+
+    if(result == -1) syslog(LOG_ERR, "stat %s failed due to : %s with error %d", path, strerror(err), err);
+
+    if(S_ISDIR(dir.st_mode)){
+        result = nftw(path, remove_entry, 16, FTW_DEPTH | FTW_MOUNT | FTW_PHYS);
+        err = errno;
+        if(result == -1) syslog(LOG_ERR, "Removing crate %s failed due to : %s with error %d", path, strerror(err), err);
+    }
+    else{
+        strcpy(output, "Crate not found");
+    }
+
+    free(path);
+    return 0;
+}
+
+static int remove_entry(const char *path, const struct stat *sb, int type, struct FTW *ftwbuf){
+    (void)sb; (void)type; (void)ftwbuf;
+    return remove(path);
+}
+
 static int spawn(struct hashnode_s* crate){
-    char *nsdir, *pid_fd, *crate_prop_path, *cgroupcrate = malloc(MAX_PATH_SIZE);
     struct stat dir;
     int oldrootexists = 0;
+    char *nsdir = malloc(MAX_PATH_SIZE);
+    char *pid_fd = malloc(MAX_PATH_SIZE);
+    char *crate_prop_path = malloc(MAX_PATH_SIZE);
+    char *cgroupcrate = malloc(MAX_PATH_SIZE);
+
+    memset(&dir, 0, sizeof(struct stat));
 
     if(unshare(CLONE_NEWUTS | CLONE_NEWNS | CLONE_NEWPID | CLONE_NEWIPC | CLONE_NEWCGROUP | CLONE_NEWNET) == 0){
         syslog(LOG_NOTICE, "Unshare success");
@@ -385,6 +472,8 @@ static int spawn(struct hashnode_s* crate){
         exit(0);
     }
     crate->pid = child_f;
+    crate->st = RUNNING;
+    insertnode(ht, crate);
 
     free(nsdir);
     free(pid_fd);
@@ -393,6 +482,33 @@ static int spawn(struct hashnode_s* crate){
     return 0;
 }
 
+void listcrate(){
+    DIR *dir;
+    struct dirent *entry;
+    dir = opendir(CRATE_PATH);
+    if(dir == NULL){
+        printf("Error listing crates\n");
+    }
+    printf("crate\n-----\n");
+    while((entry = readdir(dir)) != NULL){
+        if(entry->d_type == DT_DIR && strlen(entry->d_name) > 2) printf("%s\n",entry->d_name);
+    }
+    if(closedir(dir) == -1) printf("ERROR closing Dir");
+}
+
+void errorhandler(char *usercmd){
+    perror("ERROR Message:");
+    syslog(LOG_ERR, "%s", usercmd);
+    exit(EXIT_FAILURE);
+}
+
 void stopdaemon(int sig){
+    (void)sig;
     keep_running = 0;
+}
+
+int acknowledgeuser(struct pollfd *fd, struct hashnode_s *crate_data){
+    (void)fd;
+    (void)crate_data;
+    return 0;
 }

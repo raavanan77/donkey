@@ -11,120 +11,101 @@
 #include <string.h>
 #include <unistd.h>
 
-void errorhandler(char *msg);
-void getcrate(struct hashnode_s* hnode);
-int execcrate(int argc, char* argv[]);
-int removeimage(int argc, char *argv[]);
+void errorhandler(const char *msg);
+void getcrate(struct hashnode_s* crate);
+int execcrate(struct hashnode_s* crate, char *dcmd);
 enum COMMAND commandresolver(char *arg);
 int sendcommands(struct commands_s *data);
 
 int main(int argc, char *argv[]){
     struct hashnode_s crate;
     struct commands_s user_cmd;
+    char *bashcmd = malloc(MAX_PATH_SIZE * 4);
 
     if(argc < 1){
         fprintf(stderr, "Usage: %s <child-hostname> <rootfs_path> <oldroot_path>\n", argv[0]);
         exit(EXIT_SUCCESS);
     }
-    else if(strcmp(argv[1], "rm") == 0){
-        removeimage(argc, argv);
+
+    enum COMMAND cliopt = commandresolver(argv[1]);
+    switch(cliopt){
+        case CREATE:
+        case RUN:
+        case STOP:
+        case START:
+            memset(&user_cmd, 0, sizeof(user_cmd));
+            user_cmd.cmd = cliopt;
+            if(user_cmd.cmd == CREATE){
+                strcpy(user_cmd.args.cratename, argv[3]);
+                strcpy(user_cmd.args.imagename, argv[4]);
+            }
+            else{
+                strcpy(user_cmd.args.cratename, argv[2]);
+            }
+            if(sendcommands(&user_cmd) != 0) errorhandler("Failed to execute the command, Make sure the request is valid");
+            break;
+        case RM:
+            memset(&user_cmd, 0, sizeof(user_cmd));
+            user_cmd.cmd = cliopt;
+            strcpy(user_cmd.args.cratename, argv[2]);
+            printf("[CASE] Given cmd %s and it's enum %d\n", argv[1], user_cmd.cmd);
+            if(sendcommands(&user_cmd) != 0) errorhandler("Failed to execute the command, Make sure the request is valid");
+            break;
+        case EXEC:
+            strcpy(bashcmd, argv[3]);
+            execcrate(&crate, bashcmd);
+            break;
+        case PS:        // PS will dump all available crates until I fix it or add more commands/arguments
+        case STOPD:
+            memset(&user_cmd, 0, sizeof(user_cmd));
+            user_cmd.cmd = cliopt;
+            printf("[CASE] Given cmd %s and it's enum %d\n", argv[1], user_cmd.cmd);
+            if(sendcommands(&user_cmd) != 0) errorhandler("Failed to execute the command, Make sure the request is valid");
+            break;
+        default:
+            printf("Invalid command\n");
+            break;
     }
-    else if(commandresolver(argv[1]) == PS){
-        listcrate();
-    }
-    else if (commandresolver(argv[1]) == STOPD){
-        memset(&user_cmd, 0, sizeof(user_cmd));
-        user_cmd.cmd = commandresolver(argv[1]);
-        if(sendcommands(&user_cmd) != 0) errorhandler("Failed to execute/send the command to daemon, Make sure the request is valid");
-    }
-    else{
-        execcrate(argc, argv);
-    }
+
+    free(bashcmd);
+    return 0;
 }
 
-void getcrate(struct hashnode_s* hnode){
-
+void getcrate(struct hashnode_s* crate){
+    (void)crate;
 }
 
-int execcrate(int argc, char* argv[]){
+int execcrate(struct hashnode_s* crate, char *dcmd){
     int namespace_fds[6];
     int namespaces[6] = {CLONE_NEWUTS, CLONE_NEWNS, CLONE_NEWPID, CLONE_NEWIPC, CLONE_NEWCGROUP, CLONE_NEWNET};
     char *namespaces_file[6] = {"uts", "mnt", "pid", "ipc", "cgroup", "net"};
     char namespace_path[128];
-    int rcrate = state->cratecount;
-    if(rcrate > -1 && commandresolver(argv[1]) == EXEC){
-        int yes = 1;
-        int crateidx = 0;
-        for(int i = 0; i < state->cratecount + 1; i++){
-            if(strcmp(state->crates[i].cratename, argv[2]) == 0){
-                crateidx = i;
-                break;
-            }
-        }
-        for(int i = 0; i < 6; i++){
-            sprintf(namespace_path, "/proc/%d/ns/%s", state->crates[crateidx].proc, namespaces_file[i]);
-            namespace_fds[i] = open(namespace_path, O_RDONLY);
-            if(namespace_fds[i] > -1){
-                setns(namespace_fds[i], namespaces[i]);
-            }
-        }
-        pid_t child = fork();
-        if( child == 0){
-            char cmd[16];
-            strcpy(cmd, argv[3]);
-            char *token;
-            char *delimit = "/";
-            char execarg[16];
-            if(access(argv[3], X_OK) == 0){
-                token = (strtok(argv[3], delimit));
-                while(token != NULL){
-                    strcpy(execarg, token);
-                    token = strtok(NULL, delimit);
-                }
-                execl(cmd, execarg, NULL);
-            }
-        }
-        waitpid(child, 0, 0);
-        for(int x = 0; x < 6; x++){
-            close(namespace_fds[x]);
-        }
-        exit(EXIT_SUCCESS);
-    }
-    else{
-        memset(&user_cmd, 0, sizeof(user_cmd));
-        user_cmd.cmd = commandresolver(argv[1]);
-        if(user_cmd.cmd == 1){
-            strcpy(user_cmd.args.cratename,argv[3]);
-            strcpy(user_cmd.args.imagename,argv[4]);
-        }
-        else{
-            strcpy(user_cmd.args.cratename,argv[2]);
-        }
-        if(sendcommands(&user_cmd) != 0) errorhandler("Failed to execute the command, Make sure the request is valid");
-    }
-    return 0;
-}
+    memset(namespace_path, 0, 128);
 
-int removeimage(int argc, char* argv[]){
-    if(argc < 3) {
-        fprintf(stderr, "Usage: %s <child-hostname> <rootfs_path> <oldroot_path>\n", argv[0]);
-        exit(EXIT_FAILURE);
+    for(int i = 0; i < 6; i++){
+        sprintf(namespace_path, "/proc/%d/ns/%s", crate->pid, namespaces_file[i]);
+        namespace_fds[i] = open(namespace_path, O_RDONLY);
+        if(namespace_fds[i] > -1){
+            setns(namespace_fds[i], namespaces[i]);
+        }
     }
-    struct stat rmdir;
-    char path[MAX_PATH_SIZE];
-    for(int i = 2; i < argc - 1; i++){
-        sprintf(path, "%s%s", CRATE_PATH, argv[i]);
-        stat(path, &rmdir);
-        if(S_ISDIR(rmdir.st_mode)){
-            sprintf(path, "rm -rf %s%s", CRATE_PATH, argv[i]);
-            if(system(path) == -1) printf("Unable to remove crate"); // Lazy work, I'll improve later
-            else{
-                printf("crate %s removed\n", argv[i]);
+    pid_t child = fork();
+    if( child == 0){
+        char *token;
+        char *delimit = "/";
+        char execarg[16];
+        if(access(dcmd, X_OK) == 0){
+            token = (strtok(dcmd, delimit));
+            while(token != NULL){
+                strcpy(execarg, token);
+                token = strtok(NULL, delimit);
             }
+            execl(dcmd, execarg, NULL);
         }
-        else{
-            printf("Image not found\n");
-        }
+    }
+    waitpid(child, 0, 0);
+    for(int x = 0; x < 6; x++){
+        close(namespace_fds[x]);
     }
     exit(EXIT_SUCCESS);
 }
@@ -141,34 +122,47 @@ enum COMMAND commandresolver(char *arg){
     else if(strcmp(arg, "create") == 0) cmd = CREATE;
     else if(strcmp(arg, "rm") == 0) cmd = RM;
     else if(strcmp(arg, "rmi") == 0) cmd = RMI;
-    else return ERR;
+    else return CMDERR;
     return cmd;
 }
 
 int sendcommands(struct commands_s *data){
-    int fd, size;
+    int fd, size = 0;
     struct sockaddr_un unix_sock;
     unsigned char buffer[sizeof(*data)];
+
+    memset(&unix_sock, 0, sizeof(struct sockaddr_un));
+    memset(buffer, 0, sizeof(struct commands_s));
 
     unix_sock.sun_family = AF_UNIX;
     strcpy(unix_sock.sun_path, "/var/lib/donkey/donkey.sock");
 
     fd = socket(AF_UNIX, SOCK_STREAM, 0);
-    if(fd < 0) errorhandler("Failed to create socket");
-    if(connect(fd, (struct sockaddr*)&unix_sock, sizeof(unix_sock)) < 0) errorhandler("Failed to connect to socket");
-    if(data->cmd == STOPD) bufferstream(data, buffer, STOPD);
-    else {
-        size = data->cmd == CREATE ? bufferstream(data, buffer, CREATE) : bufferstream(data, buffer, 0);
+    if(fd < 0){
+        errorhandler("Failed to create socket");
+        goto finish;
     }
+    if(connect(fd, (struct sockaddr*)&unix_sock, sizeof(unix_sock)) < 0){
+        errorhandler("Failed to connect to socket, Check whether the daemon is running or not");
+        goto finish;
+    }
+
+    if(data->cmd == STOPD || data->cmd == PS){
+        size = bufferstream(data, buffer, STOPD);
+    }
+    else {
+        size = data->cmd == CREATE ? bufferstream(data, buffer, CREATE) : bufferstream(data, buffer, 0); // Not suppose to "0" because enum command IMAGE is also "0". Fix me.
+    }
+
     int rc = write(fd, buffer, size);
     if(rc == -1) {
-        close(fd);
         errorhandler("Failed to execute the command, Make sure the request is valid");
     }
-    exit(EXIT_SUCCESS);
+finish:
+    close(fd);
+    return 0;
 }
 
-void errorhandler(char *msg){
-    perror("Error Message:");
-    exit(EXIT_FAILURE);
+void errorhandler(const char *msg){
+    perror(msg);
 }
